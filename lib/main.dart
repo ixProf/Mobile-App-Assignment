@@ -4,30 +4,56 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
+
+part 'post_widgets.dart';
 
 void main() {
   runApp(const MyApp());
 }
 
-class MyApp extends StatelessWidget {
+class MyApp extends StatefulWidget {
   const MyApp({super.key});
 
   @override
+  State<MyApp> createState() => _MyAppState();
+}
+
+class _MyAppState extends State<MyApp> {
+  final _themeMode = ValueNotifier(ThemeMode.system);
+
+  @override
+  void dispose() {
+    _themeMode.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      debugShowCheckedModeBanner: false,
-      title: 'API Items',
-      theme: ThemeData(colorSchemeSeed: Colors.indigo, useMaterial3: true),
-      home: const ItemsPage(),
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: _themeMode,
+      builder: (context, mode, child) => MaterialApp(
+        debugShowCheckedModeBanner: false,
+        title: 'Items from an API',
+        theme: ThemeData(colorSchemeSeed: Colors.indigo, useMaterial3: true),
+        darkTheme: ThemeData(
+          colorSchemeSeed: Colors.indigo,
+          brightness: Brightness.dark,
+          useMaterial3: true,
+        ),
+        themeMode: mode,
+        home: child,
+      ),
+      child: ItemsPage(
+        onToggleTheme: (isDark) {
+          _themeMode.value = isDark ? ThemeMode.light : ThemeMode.dark;
+        },
+      ),
     );
   }
 }
-
-// ===========================================================================
-// Task 1 part: model + search
-// ===========================================================================
 
 /// Which field the search looks in.
 enum SearchField {
@@ -85,10 +111,6 @@ class Item {
   }
 }
 
-// ===========================================================================
-// Task 2 part: simulated server + error handling
-// ===========================================================================
-
 enum ServerMode { normal, slow, flaky, hangs }
 
 class ServerResponse {
@@ -97,55 +119,79 @@ class ServerResponse {
   const ServerResponse(this.statusCode, this.body);
 }
 
-/// Simulated server. It serves the same assets/posts.json as before,
-/// but can behave badly: slow, flaky (503 twice, then OK) or hanging.
+/// Serves the bundled posts and simulates unreliable network responses.
 class FakeServer {
   int _flakyCalls = 0;
+  Timer? _responseTimer;
+  Completer<void>? _responseDelay;
+
   void reset() => _flakyCalls = 0;
+
+  void cancelPendingResponse() {
+    _responseTimer?.cancel();
+    _responseTimer = null;
+    final delay = _responseDelay;
+    _responseDelay = null;
+    delay?.completeError(const _RequestCancelled());
+  }
 
   Future<ServerResponse> get(ServerMode mode) async {
     switch (mode) {
       case ServerMode.normal:
-        return _ok();
+        break;
       case ServerMode.slow:
-        await Future.delayed(const Duration(seconds: 2));
-        return _ok();
+        await _waitForResponse(const Duration(seconds: 2));
       case ServerMode.flaky:
-        _flakyCalls++;
-        if (_flakyCalls <= 2) {
+        if (++_flakyCalls <= 2) {
           return const ServerResponse(503, 'Service Unavailable');
         }
-        return _ok();
       case ServerMode.hangs:
-        await Future.delayed(const Duration(seconds: 60)); // never in time
-        return _ok();
+        await _waitForResponse(const Duration(seconds: 60));
     }
+    return ServerResponse(
+      200,
+      await rootBundle.loadString('assets/posts.json'),
+    );
   }
 
-  Future<ServerResponse> _ok() async =>
-      ServerResponse(200, await rootBundle.loadString('assets/posts.json'));
+  Future<void> _waitForResponse(Duration duration) {
+    final delay = _responseDelay = Completer<void>();
+    _responseTimer = Timer(duration, () {
+      _responseDelay = null;
+      _responseTimer = null;
+      delay.complete();
+    });
+    return delay.future;
+  }
+}
+
+class _RequestCancelled implements Exception {
+  const _RequestCancelled();
 }
 
 class NetError implements Exception {
   final String message;
   final bool offline;
-  NetError(this.message, {this.offline = false});
+  final bool retryable;
+
+  const NetError(this.message, {this.offline = false, this.retryable = false});
 }
 
-/// Technical cause -> human message.
-NetError mapError(Object e) {
-  if (e is NetError) return e;
-  if (e is TimeoutException) return NetError('The server is taking too long.');
-  if (e is SocketException) return NetError("Can't reach the server.");
-  return NetError('Something went wrong. Please try again.');
+NetError mapError(Object error) {
+  if (error is NetError) return error;
+  if (error is TimeoutException) {
+    return const NetError('The server is taking too long.', retryable: true);
+  }
+  if (error is SocketException) {
+    return const NetError("Can't reach the server.", retryable: true);
+  }
+  return const NetError('Something went wrong. Please try again.');
 }
-
-// ===========================================================================
-// UI
-// ===========================================================================
 
 class ItemsPage extends StatefulWidget {
-  const ItemsPage({super.key});
+  const ItemsPage({super.key, this.onToggleTheme});
+
+  final ValueChanged<bool>? onToggleTheme;
 
   @override
   State<ItemsPage> createState() => _ItemsPageState();
@@ -156,188 +202,328 @@ class _ItemsPageState extends State<ItemsPage> {
   static const int maxAttempts = 3;
   static const Duration requestTimeout = Duration(seconds: 5);
 
-  // search + pagination
-  final TextEditingController searchController = TextEditingController();
-  final ScrollController scrollController = ScrollController();
-  String query = '';
-  SearchField searchField = SearchField.all;
-  int currentPage = 0; // zero-based
+  final _searchController = TextEditingController();
+  final _scrollController = ScrollController();
+  String _query = '';
+  SearchField _searchField = SearchField.all;
+  int _currentPage = 0;
 
-  // network state
-  final FakeServer _server = FakeServer();
+  final _server = FakeServer();
+  final _connectivity = Connectivity();
+  final _networkLog = ValueNotifier<List<_NetworkEvent>>(const []);
+  List<Item> _allItems = [];
   ServerMode _mode = ServerMode.normal;
-  List<Item> _allItems = []; // kept on screen even after a failure
   bool _loading = false;
   bool _stillWorking = false;
   bool _offline = false;
-  bool _errorWasOffline = false;
-  String? _status; // "Retrying in 2s (attempt 3 of 3)..."
-  String? _error;
-
+  bool _outdated = false;
+  int _connectivityRevision = 0;
+  int _attempt = 0;
+  int? _retrySeconds;
+  NetError? _error;
+  DateTime? _lastUpdated;
   Timer? _slowTimer;
-  StreamSubscription<List<ConnectivityResult>>? _connSub;
+  Timer? _backoffTimer;
+  Completer<void>? _backoff;
+  StreamSubscription<List<ConnectivityResult>>? _connectionSubscription;
 
   @override
   void initState() {
     super.initState();
-    Connectivity().checkConnectivity().then(_updateConnectivity);
-    _connSub = Connectivity().onConnectivityChanged.listen((r) {
-      final wasOffline = _offline;
-      _updateConnectivity(r);
-      // Network came back -> retry by itself
-      if (wasOffline && !_offline && _errorWasOffline && !_loading) {
-        _load();
-      }
-    });
-    _load();
+    _connectionSubscription = _connectivity.onConnectivityChanged.listen(
+      (results) {
+        _connectivityRevision++;
+        _updateOffline(_isNone(results));
+      },
+      onError: (Object error) {
+        _log('Connectivity updates unavailable', _NetworkEventKind.failure);
+      },
+    );
+    unawaited(_load());
   }
 
   @override
   void dispose() {
-    searchController.dispose();
-    scrollController.dispose();
     _slowTimer?.cancel();
-    _connSub?.cancel();
+    _backoffTimer?.cancel();
+    _backoff?.complete();
+    _server.cancelPendingResponse();
+    _connectionSubscription?.cancel();
+    _networkLog.dispose();
+    _searchController.dispose();
+    _scrollController.dispose();
     super.dispose();
   }
 
-  bool _isNone(List<ConnectivityResult> r) =>
-      r.isEmpty || r.every((c) => c == ConnectivityResult.none);
+  bool _isNone(List<ConnectivityResult> results) =>
+      results.isEmpty ||
+      results.every((result) => result == ConnectivityResult.none);
 
-  void _updateConnectivity(List<ConnectivityResult> r) {
-    if (mounted) setState(() => _offline = _isNone(r));
+  void _log(String message, _NetworkEventKind kind) {
+    if (!mounted) return;
+    _networkLog.value = [
+      _NetworkEvent(DateTime.now(), message, kind),
+      ..._networkLog.value.take(99),
+    ];
   }
 
-  Future<bool> _isOffline() async =>
-      _isNone(await Connectivity().checkConnectivity());
+  void _updateOffline(bool offline) {
+    if (!mounted || _offline == offline) return;
+    setState(() => _offline = offline);
+    if (offline) {
+      _log('Connection lost', _NetworkEventKind.offline);
+      return;
+    }
+    _log('Connection restored', _NetworkEventKind.success);
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(
+          content: Text('Back online'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    if (_error?.offline == true) unawaited(_load());
+  }
 
-  /// connectivity check -> timeout -> retry with exponential backoff.
-  Future<List<Item>> _fetchWithRetry() async {
-    NetError last = NetError('Unknown error');
-
+  Future<List<Item>?> _fetchWithRetry(ServerMode mode) async {
     for (var attempt = 1; attempt <= maxAttempts; attempt++) {
-      // 1) 'none' is a reliable offline signal
-      if (await _isOffline()) {
-        throw NetError(
+      // Check before each request. An interface alone does not prove reachability.
+      final revision = _connectivityRevision;
+      final results = await _connectivity.checkConnectivity().catchError((
+        Object error,
+      ) {
+        _log('Connectivity check failed', _NetworkEventKind.failure);
+        throw error;
+      });
+      if (!mounted) return null;
+      if (revision == _connectivityRevision) _updateOffline(_isNone(results));
+      if (_offline) {
+        _log('Offline: request not sent', _NetworkEventKind.offline);
+        throw const NetError(
           "You're offline. Turn off airplane mode and try again.",
           offline: true,
         );
       }
+      setState(() {
+        _attempt = attempt;
+        _retrySeconds = null;
+      });
+      _log('Attempt $attempt started', _NetworkEventKind.info);
 
       try {
-        // 2) request with a timeout
-        final res = await _server.get(_mode).timeout(requestTimeout);
-
-        if (res.statusCode >= 200 && res.statusCode < 300) {
-          final List<dynamic> data = jsonDecode(res.body) as List<dynamic>;
-          return data
-              .map((e) => Item.fromJson(e as Map<String, dynamic>))
-              .toList();
+        // Bound each request independently so a hang cannot stall the load.
+        final response = await _server.get(mode).timeout(requestTimeout);
+        if (!mounted) return null;
+        return _decodeResponse(response, attempt);
+      } catch (cause) {
+        if (!mounted) return null;
+        final error = mapError(cause);
+        if (cause is! NetError) {
+          final failure = switch (cause) {
+            TimeoutException() => 'request timed out',
+            SocketException() => 'connection failed',
+            _ => 'unexpected error',
+          };
+          _log('Attempt $attempt → $failure', _NetworkEventKind.failure);
         }
-        if (res.statusCode == 401) {
-          throw NetError('Please log in again.'); // do not retry
+        if (!error.retryable) throw error;
+        if (attempt == maxAttempts) {
+          _log('Giving up after $attempt attempts', _NetworkEventKind.failure);
+          throw error;
         }
-        if (res.statusCode >= 400 && res.statusCode < 500) {
-          throw NetError('The request was rejected.'); // do not retry
-        }
-        last = NetError('The server had a problem. Try again later.');
-      } on NetError {
-        rethrow; // 4xx -> stop immediately
-      } on FormatException {
-        throw NetError('The data was not in the expected format.');
-      } catch (e) {
-        last = mapError(e); // timeout / socket -> retryable
+      } finally {
+        _server.cancelPendingResponse();
       }
 
-      if (attempt == maxAttempts) break; // give up
-
-      // 3) exponential backoff: 1s, 2s, 4s ...
-      final wait = 1 << (attempt - 1);
-      if (mounted) {
-        setState(() => _status =
-        'Retrying in ${wait}s (attempt ${attempt + 1} of $maxAttempts)...');
-      }
-      await Future.delayed(Duration(seconds: wait));
+      // Wait 1s, then 2s. The same timer drives the visible countdown.
+      await _waitBeforeRetry(1 << (attempt - 1));
+      if (!mounted) return null;
     }
-    throw last;
+    return null;
+  }
+
+  List<Item> _decodeResponse(ServerResponse response, int attempt) {
+    final code = response.statusCode;
+    if (code >= 200 && code < 300) {
+      try {
+        final data = jsonDecode(response.body) as List<dynamic>;
+        final items = data
+            .map((entry) => Item.fromJson(entry as Map<String, dynamic>))
+            .toList();
+        _log(
+          'Attempt $attempt → $code OK (${items.length} items)',
+          _NetworkEventKind.success,
+        );
+        return items;
+      } on FormatException {
+        throw _invalidResponse(attempt, code);
+      } on TypeError {
+        throw _invalidResponse(attempt, code);
+      }
+    }
+    if (code >= 500 && code < 600) {
+      _log('Attempt $attempt → $code server error', _NetworkEventKind.failure);
+      throw const NetError(
+        'The server had a problem. Try again later.',
+        retryable: true,
+      );
+    }
+    _log('Attempt $attempt → $code', _NetworkEventKind.failure);
+    if (code == 401) throw const NetError('Please log in again.');
+    if (code >= 400 && code < 500) {
+      throw const NetError('The request was rejected.');
+    }
+    throw const NetError('Something went wrong. Please try again.');
+  }
+
+  NetError _invalidResponse(int attempt, int code) {
+    _log('Attempt $attempt → $code invalid data', _NetworkEventKind.failure);
+    return const NetError('The data was not in the expected format.');
+  }
+
+  Future<void> _waitBeforeRetry(int seconds) {
+    final backoff = _backoff = Completer<void>();
+    setState(() => _retrySeconds = seconds);
+    _log('Waiting ${seconds}s before retry', _NetworkEventKind.waiting);
+    _backoffTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      final remaining = seconds - timer.tick;
+      if (remaining <= 0) {
+        timer.cancel();
+        _backoffTimer = null;
+        _backoff = null;
+        if (mounted) setState(() => _retrySeconds = null);
+        backoff.complete();
+      } else if (mounted) {
+        setState(() => _retrySeconds = remaining);
+      }
+    });
+    return backoff.future;
   }
 
   Future<void> _load() async {
-    if (_loading) return;
+    if (!mounted || _loading) return;
+    final mode = _mode;
     _server.reset();
     setState(() {
       _loading = true;
       _stillWorking = false;
       _error = null;
-      _status = null;
+      _attempt = 0;
+      _retrySeconds = null;
     });
 
-    // After a few seconds say it is slow, not dead
-    _slowTimer?.cancel();
     _slowTimer = Timer(const Duration(seconds: 3), () {
       if (mounted && _loading) setState(() => _stillWorking = true);
     });
 
     try {
-      final items = await _fetchWithRetry();
-      if (!mounted) return;
+      final items = await _fetchWithRetry(mode);
+      if (!mounted || items == null) return;
       setState(() {
         _allItems = items;
-        _errorWasOffline = false;
-        currentPage = 0;
+        _lastUpdated = DateTime.now();
+        _outdated = false;
+        _currentPage = 0;
       });
-    } catch (e) {
-      final err = mapError(e);
+    } catch (cause) {
       if (!mounted) return;
       setState(() {
-        _error = err.message;
-        _errorWasOffline = err.offline;
+        _error = mapError(cause);
+        _outdated = _allItems.isNotEmpty;
       });
     } finally {
       _slowTimer?.cancel();
-      if (mounted) {
-        setState(() {
-          _loading = false;
-          _stillWorking = false;
-          _status = null;
-        });
-      }
+      if (mounted) setState(() => _loading = false);
     }
+    // Reconnect can arrive before the offline failure has reached this load.
+    if (mounted && _error?.offline == true && !_offline) unawaited(_load());
   }
 
-  void goToPage(int page) {
-    setState(() => currentPage = page);
-    if (scrollController.hasClients) {
-      scrollController.jumpTo(0);
-    }
+  void _goToPage(int page) {
+    setState(() => _currentPage = page);
+    if (_scrollController.hasClients) _scrollController.jumpTo(0);
   }
 
-  String get hintText {
-    switch (searchField) {
-      case SearchField.userId:
-        return 'Enter user id (1 - 10)';
-      case SearchField.postId:
-        return 'Enter exact post id (e.g. 15)';
-      case SearchField.title:
-        return 'Search in title';
-      case SearchField.body:
-        return 'Search in body';
-      case SearchField.all:
-        return 'Search in ids, title, and body';
-    }
-  }
+  String get _hintText => switch (_searchField) {
+    SearchField.userId => 'Enter user id (1 - 10)',
+    SearchField.postId => 'Enter exact post id (e.g. 15)',
+    SearchField.title => 'Search in title',
+    SearchField.body => 'Search in body',
+    SearchField.all => 'Search in ids, title, and body',
+  };
 
-  bool get isNumericField =>
-      searchField == SearchField.userId || searchField == SearchField.postId;
+  bool get _isNumericField =>
+      _searchField == SearchField.userId || _searchField == SearchField.postId;
+
+  void _updateQuery(String query) {
+    setState(() {
+      _query = query;
+      _currentPage = 0;
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final updated = _lastUpdated;
+    final filtered = _allItems
+        .where((item) => item.matches(_query, _searchField))
+        .toList();
+    final totalPages = (filtered.length / pageSize).ceil();
+    final page = totalPages == 0 ? 0 : min(_currentPage, totalPages - 1);
+    final start = page * pageSize;
+    final pageItems = filtered.sublist(
+      start,
+      min(start + pageSize, filtered.length),
+    );
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Items from an API'),
+        toolbarHeight: 68,
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Items from an API',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            if (updated != null)
+              Text(
+                'Updated ${_clockTime(updated)}${_outdated ? ' (outdated)' : ''}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: _outdated ? colors.error : colors.onSurfaceVariant,
+                ),
+              ),
+          ],
+        ),
         actions: [
+          IconButton(
+            tooltip: 'Network log',
+            onPressed: () => showModalBottomSheet<void>(
+              context: context,
+              showDragHandle: true,
+              useSafeArea: true,
+              isScrollControlled: true,
+              builder: (context) => _NetworkLogSheet(events: _networkLog),
+            ),
+            icon: const Icon(Icons.receipt_long_outlined),
+          ),
+          if (widget.onToggleTheme != null)
+            IconButton(
+              tooltip: isDark
+                  ? 'Switch to light theme'
+                  : 'Switch to dark theme',
+              onPressed: () => widget.onToggleTheme!(isDark),
+              icon: Icon(
+                isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
+              ),
+            ),
           IconButton(
             tooltip: 'Refresh',
             onPressed: _loading ? null : _load,
@@ -345,217 +531,218 @@ class _ItemsPageState extends State<ItemsPage> {
           ),
         ],
       ),
-      body: Column(
-        children: [
-          // Offline banner
-          if (_offline)
-            Container(
-              width: double.infinity,
-              color: cs.errorContainer,
-              padding: const EdgeInsets.all(10),
-              child: Row(
-                children: [
-                  Icon(Icons.wifi_off, color: cs.onErrorContainer),
-                  const SizedBox(width: 8),
-                  Text(
-                    "You're offline",
-                    style: TextStyle(color: cs.onErrorContainer),
-                  ),
-                ],
-              ),
-            ),
-
-          // Server mode (for testing the lab scenarios)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-            child: Row(
+      body: SafeArea(
+        top: false,
+        bottom: totalPages == 0,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 760),
+            child: Column(
               children: [
-                const Text('Server mode: '),
-                const SizedBox(width: 8),
-                DropdownButton<ServerMode>(
-                  value: _mode,
-                  onChanged: _loading
-                      ? null
-                      : (m) => setState(() => _mode = m!),
-                  items: [
-                    for (final m in ServerMode.values)
-                      DropdownMenuItem(value: m, child: Text(m.name)),
-                  ],
+                if (_offline) const _OfflineBanner(),
+                if (_loading || _error != null) _buildFeedback(),
+                Expanded(
+                  child: RefreshIndicator(
+                    onRefresh: _load,
+                    child: CustomScrollView(
+                      controller: _scrollController,
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      keyboardDismissBehavior:
+                          ScrollViewKeyboardDismissBehavior.onDrag,
+                      slivers: [
+                        SliverToBoxAdapter(child: _buildControls(theme)),
+                        if (_loading && _lastUpdated == null)
+                          const SliverPadding(
+                            padding: EdgeInsets.fromLTRB(16, 6, 16, 16),
+                            sliver: SliverToBoxAdapter(
+                              child: _SkeletonCards(count: pageSize),
+                            ),
+                          )
+                        else if (pageItems.isEmpty)
+                          SliverFillRemaining(
+                            hasScrollBody: false,
+                            child: _buildEmptyState(),
+                          )
+                        else
+                          SliverPadding(
+                            padding: const EdgeInsets.fromLTRB(16, 6, 16, 16),
+                            sliver: SliverList.list(
+                              children: [
+                                for (final (index, item) in pageItems.indexed)
+                                  _PostEntry(
+                                    key: ValueKey(item.id),
+                                    item: item,
+                                    index: index,
+                                    query: _query.trim(),
+                                    searchField: _searchField,
+                                  ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
                 ),
               ],
             ),
           ),
-
-          // Search box
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
-            child: SearchBar(
-              controller: searchController,
-              hintText: hintText,
-              leading: const Icon(Icons.search),
-              keyboardType:
-              isNumericField ? TextInputType.number : TextInputType.text,
-              trailing: [
-                if (query.isNotEmpty)
-                  IconButton(
-                    tooltip: 'Clear',
-                    icon: const Icon(Icons.close),
-                    onPressed: () {
-                      searchController.clear();
-                      setState(() {
-                        query = '';
-                        currentPage = 0;
-                      });
-                    },
+        ),
+      ),
+      bottomNavigationBar: totalPages == 0
+          ? null
+          : ColoredBox(
+              color: colors.surfaceContainerLow,
+              child: Center(
+                heightFactor: 1,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 760),
+                  child: _PaginationBar(
+                    page: page,
+                    totalPages: totalPages,
+                    totalItems: filtered.length,
+                    onPrevious: page > 0 ? () => _goToPage(page - 1) : null,
+                    onNext: page < totalPages - 1
+                        ? () => _goToPage(page + 1)
+                        : null,
                   ),
+                ),
+              ),
+            ),
+    );
+  }
+
+  Widget _buildControls(ThemeData theme) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Server mode', style: theme.textTheme.labelLarge),
+          const SizedBox(height: 4),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: SegmentedButton<ServerMode>(
+              showSelectedIcon: false,
+              style: const ButtonStyle(
+                padding: WidgetStatePropertyAll(
+                  EdgeInsets.symmetric(horizontal: 9),
+                ),
+              ),
+              segments: const [
+                ButtonSegment(
+                  value: ServerMode.normal,
+                  label: Text('Normal'),
+                  icon: Icon(Icons.bolt),
+                ),
+                ButtonSegment(
+                  value: ServerMode.slow,
+                  label: Text('Slow'),
+                  icon: Icon(Icons.slow_motion_video),
+                ),
+                ButtonSegment(
+                  value: ServerMode.flaky,
+                  label: Text('Flaky'),
+                  icon: Icon(Icons.casino),
+                ),
+                ButtonSegment(
+                  value: ServerMode.hangs,
+                  label: Text('Hangs'),
+                  icon: Icon(Icons.hourglass_empty),
+                ),
               ],
-              onChanged: (value) => setState(() {
-                query = value;
-                currentPage = 0;
-              }),
+              selected: {_mode},
+              onSelectionChanged: _loading
+                  ? null
+                  : (selection) => setState(() => _mode = selection.single),
             ),
           ),
-
-          // Search-by chips
-          SizedBox(
-            height: 48,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 12),
+          const SizedBox(height: 12),
+          SearchBar(
+            controller: _searchController,
+            hintText: _hintText,
+            leading: const Icon(Icons.search),
+            padding: const WidgetStatePropertyAll(
+              EdgeInsets.symmetric(horizontal: 16),
+            ),
+            elevation: const WidgetStatePropertyAll(0),
+            keyboardType: _isNumericField
+                ? TextInputType.number
+                : TextInputType.text,
+            trailing: [
+              if (_query.isNotEmpty)
+                IconButton(
+                  tooltip: 'Clear',
+                  icon: const Icon(Icons.close),
+                  onPressed: () {
+                    _searchController.clear();
+                    _updateQuery('');
+                  },
+                ),
+            ],
+            onChanged: _updateQuery,
+          ),
+          const SizedBox(height: 6),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
               children: [
                 for (final field in SearchField.values)
                   Padding(
                     padding: const EdgeInsets.only(right: 8),
                     child: ChoiceChip(
                       label: Text(field.label),
-                      selected: searchField == field,
-                      onSelected: (_) => setState(() {
-                        searchField = field;
-                        currentPage = 0;
+                      selected: _searchField == field,
+                      onSelected: (selected) => setState(() {
+                        _searchField = field;
+                        _currentPage = 0;
                       }),
                     ),
                   ),
               ],
             ),
           ),
-
-          // Loading / error feedback
-          _buildFeedback(cs),
-
-          // Results
-          Expanded(child: _buildResults()),
         ],
       ),
     );
   }
 
-  Widget _buildFeedback(ColorScheme cs) {
+  Widget _buildFeedback() {
     if (_loading) {
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-        child: Row(
-          children: [
-            const SizedBox(
-              width: 20,
-              height: 20,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                _status ?? (_stillWorking ? 'Still working...' : 'Loading...'),
-              ),
-            ),
-          ],
-        ),
+      final remaining = _retrySeconds;
+      return _LoadingStatus(
+        text: remaining != null
+            ? 'Retrying in ${remaining}s (attempt ${_attempt + 1} of $maxAttempts)...'
+            : (_stillWorking ? 'Still working...' : 'Loading...'),
+        currentAttempt: _attempt,
+        maxAttempts: maxAttempts,
       );
     }
-
-    if (_error != null) {
-      return Card(
-        color: cs.errorContainer,
-        margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Row(
-            children: [
-              Icon(Icons.error_outline, color: cs.onErrorContainer),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  _error! +
-                      (_allItems.isNotEmpty ? '\nShowing earlier data.' : ''),
-                  style: TextStyle(color: cs.onErrorContainer),
-                ),
-              ),
-              TextButton(onPressed: _load, child: const Text('Try again')),
-            ],
-          ),
-        ),
-      );
-    }
-
-    return const SizedBox.shrink();
+    return _LoadErrorCard(
+      error: _error!.message,
+      showingEarlierData: _outdated,
+      onRetry: _load,
+    );
   }
 
-  Widget _buildResults() {
-    if (_allItems.isEmpty) {
-      // Nothing to show yet: the loading / error area above explains why.
-      if (_loading || _error != null) return const SizedBox.shrink();
-      return const Center(child: Text('No items found.'));
-    }
-
-    final filtered =
-    _allItems.where((i) => i.matches(query, searchField)).toList();
-
-    if (filtered.isEmpty) {
-      return Center(
-        child: Text(
-          query.isEmpty
-              ? 'No items found.'
-              : 'No results for "$query" in ${searchField.label}.',
-        ),
+  Widget _buildEmptyState() {
+    if (_lastUpdated == null && _error != null) {
+      return const _EmptyState(
+        icon: Icons.inbox_outlined,
+        title: 'No data yet',
+        subtitle: 'Try again or pull down to load the posts.',
       );
     }
-
-    final totalPages = (filtered.length / pageSize).ceil();
-    final page = min(currentPage, totalPages - 1);
-    final start = page * pageSize;
-    final end = min(start + pageSize, filtered.length);
-    final pageItems = filtered.sublist(start, end);
-
-    return Column(
-      children: [
-        Expanded(
-          child: ListView.builder(
-            controller: scrollController,
-            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-            itemCount: pageItems.length,
-            itemBuilder: (context, index) {
-              final item = pageItems[index];
-              return Card(
-                margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                child: ListTile(
-                  leading: CircleAvatar(child: Text('${item.id}')),
-                  title: Text(item.title),
-                  subtitle: Text(
-                    'User ${item.userId}\n${item.body}',
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              );
-            },
-          ),
-        ),
-        _PaginationBar(
-          page: page,
-          totalPages: totalPages,
-          totalItems: filtered.length,
-          onPrevious: page > 0 ? () => goToPage(page - 1) : null,
-          onNext: page < totalPages - 1 ? () => goToPage(page + 1) : null,
-        ),
-      ],
+    if (_allItems.isEmpty) {
+      return const _EmptyState(
+        icon: Icons.article_outlined,
+        title: 'No items',
+        subtitle: 'The server returned no posts.',
+      );
+    }
+    return _EmptyState(
+      icon: Icons.search_off,
+      title: 'No search results',
+      subtitle: 'No matches for “${_query.trim()}” in ${_searchField.label}.',
     );
   }
 }
