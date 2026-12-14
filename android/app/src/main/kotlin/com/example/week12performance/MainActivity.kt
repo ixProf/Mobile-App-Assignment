@@ -1,4 +1,4 @@
-package com.example.my_first_app
+package com.example.week12performance
 
 import io.flutter.embedding.android.FlutterActivity
 

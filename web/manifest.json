@@ -1,11 +1,11 @@
 {
-    "name": "my_first_app",
-    "short_name": "my_first_app",
+    "name": "Performance Lab",
+    "short_name": "Perf Lab",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "background_color": "#F5F7F5",
+    "theme_color": "#113D35",
+    "description": "Compare naive and optimized traffic in the Week 12 performance lab.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

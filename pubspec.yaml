@@ -1,19 +1,18 @@
-name: week5_networking
-description: "Flutter networking lab - items from an API."
+name: week12_performance
+description: 'Flutter client for the Performance and Energy Efficiency lab.'
 publish_to: 'none'
 
 version: 1.0.0+1
 
 environment:
   sdk: ^3.9.2
+  flutter: '>=3.47.0'
 
 dependencies:
   flutter:
     sdk: flutter
 
-  cupertino_icons: ^1.0.8
   http: ^1.6.0
-  connectivity_plus: ^7.3.2
 
 dev_dependencies:
   flutter_test:
@@ -23,6 +22,3 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
-
-  assets:
-    - assets/posts.json

@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>PerfServer</RootNamespace>
+    <RollForward>LatestMajor</RollForward>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- بيحمّل آخر نسخة 3.x أوتوماتيك (محتاج إنترنت أول مرة) -->
+    <PackageReference Include="SixLabors.ImageSharp" Version="3.*" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Folder Include="images\Food\" />
+    <Folder Include="images\Music\" />
+    <Folder Include="images\Science\" />
+    <Folder Include="images\Sports\" />
+    <Folder Include="images\Tech\" />
+    <Folder Include="images\Travel\" />
+  </ItemGroup>
+
+</Project>

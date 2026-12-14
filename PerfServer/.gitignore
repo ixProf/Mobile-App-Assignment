@@ -1,0 +1,8 @@
+[Bb]in/
+[Oo]bj/
+.idea/
+.vs/
+*.user
+*.suo
+TestResults/
+/images/PUT-YOUR-PHOTOS-HERE.txt
