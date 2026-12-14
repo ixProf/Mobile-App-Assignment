@@ -131,4 +131,4 @@ flutter analyze
 flutter test
 ```
 
-The [tests](test/) cover preset and switch behavior, independent URL generation, automatic pagination and its spinner, duplicate and concurrent page protection, and batching by count and time.
+The [tests](test/) cover preset and switch behavior, independent URL generation, automatic pagination and its spinner, duplicate and concurrent page protection, and batching by count and time...
