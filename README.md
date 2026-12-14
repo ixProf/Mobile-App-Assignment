@@ -132,7 +132,3 @@ flutter test
 ```
 
 The [tests](test/) cover preset and switch behavior, independent URL generation, automatic pagination and its spinner, duplicate and concurrent page protection, and batching by count and time.
-
-### ملخص سريع للمناقشة
-
-جرّبنا نفس السيناريو في الوضعين على أول 20 عنصر و10 Likes. **Naive** جاب بيانات الـ60 عنصر مرة واحدة، و**Optimized** جاب صفحتين كل واحدة 10 عناصر. عدّاد السيرفر بيحسب حجم الردود بعد الضغط، وقراءة المقارنة بناخدها بعد ما الصور والـLikes يخلصوا. إجمالي البيانات نزل من **580.35 KB** لـ**38.03 KB**. الصور المصغّرة وفّرت أكبر حجم بيانات، وتجميع الـLikes قلّل عدد الطلبات أكتر من أي تحسين لوحده.
