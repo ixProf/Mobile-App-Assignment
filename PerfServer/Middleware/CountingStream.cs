@@ -1,6 +1,6 @@
 namespace PerfServer.Middleware;
 
-/// <summary>Stream بيعدّ البايتات اللي بتتكتب فيه وبيمرّرها زي ما هي للـ stream الأصلي.</summary>
+
 public sealed class CountingStream : Stream
 {
     private readonly Stream _inner;
